@@ -4,7 +4,15 @@ service cloud.firestore {
     function signed() { return request.auth != null; }
     function perfil() { return get(/databases/$(db)/documents/usuarios/$(request.auth.uid)).data; }
     function activo() { return signed() && exists(/databases/$(db)/documents/usuarios/$(request.auth.uid)) && perfil().activo == true; }
-    function admin() { return activo() && perfil().rol == 'admin'; }
+    // E6.1: usuario activo antiguo equivale a Encargado; no se migran documentos.
+    function rol() { return perfil().rol; }
+    function esAdmin() { return activo() && rol() == 'admin'; }
+    function esEncargado() { return activo() && rol() in ['encargado', 'usuario']; }
+    function esTecnico() { return activo() && rol() == 'tecnico'; }
+    function puedeEscribir() { return activo() && rol() in ['admin', 'encargado', 'usuario']; }
+    function escritorToma() { return activo() && rol() in ['admin', 'encargado', 'usuario']; }
+    function admin() { return esAdmin(); }
+    function registraIncidencia() { return activo() && rol() in ['admin', 'encargado', 'usuario', 'tecnico']; }
     function anual(t) { return t.get('anualCR', 0) == 1; }
     function viva(t) { return t.get('_del', false) == false && t.estado == 'abierta'; }
     function toma(tid) { return get(/databases/$(db)/documents/tomas/$(tid)).data; }
@@ -134,8 +142,16 @@ service cloud.firestore {
         && estado(toma(inv.tomaId), inv.cr) in ['cerrando', 'revirtiendo']
         && toma(inv.tomaId).crEstados[inv.cr].get('op', '') == inv.cierreCR;
     }
+    // B-1: el nombre de uso lo cambia solo el Administrador; el nombre contable
+    // se guarda una sola vez (el nombre anterior) y luego no cambia.
+    function nombreProtegido(a, b) {
+      return (b.get('nombre', '') == a.get('nombre', '') || admin())
+        && (b.get('nombreContable', null) == a.get('nombreContable', null)
+          || (a.get('nombreContable', null) == null && admin()
+            && b.get('nombreContable', null) == a.get('nombre', '')));
+    }
     function fichaEditable(bid, a, b) {
-      return identidadConservada(a, b) && regularizacionPermitida(a, b)
+      return identidadConservada(a, b) && regularizacionPermitida(a, b) && nombreProtegido(a, b)
         && (!fichaBloqueada(a) || reversionValida(bid, a, b)) && (
         !b.diff(a).affectedKeys().hasAny(['inv'])
         || (admin() && ((!resultadoAnual(a) && invPermitida(bid, b.get('inv', null)))
@@ -180,24 +196,479 @@ service cloud.firestore {
         && estado(t, a.cr) == 'cerrando' && t.crEstados[a.cr].op == op;
     }
 
+
+function esFecha(s) {
+ // Calendario gregoriano 0001–9999: meses de 30/31 días, febrero y siglos bisiestos.
+ // La alternativa final admite 29/02 solo en años divisibles por 4, salvo siglos no divisibles por 400.
+ return s is string && !s.matches('^0000-.*$')
+  && s.matches('^([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}(0[48]|[2468][048]|[13579][26])|(0[48]|[2468][048]|[13579][26])00)-02-29)$');
+}
+function costoValido(c) { return c is number && c>=0 && c-c==0; }
+function documentoActivo(p) { let d=get(p).data; return d is map && d.get('_del',false)==false && d.get('activo',true)!=false; }
+function listaOT(d,fid) {
+ let lista=d.get('mantenimientoIds',[]); let principal=d.get('mantenimientoId',null);
+ return lista.size()>0?lista:(principal!=null?[principal]:(exists(OT('OT-'+fid)) && get(OT('OT-'+fid)).data.get('fallaId',null)==fid?['OT-'+fid]:[]));
+}
+function soloCampo(cambios,campo) { return cambios==[campo].toSet(); }
+function contadores(d) { let n=d.get('nEvidencias',0); return d.nEventos is int && d.nEventos>=1 && n is int && n>=0 && n<=100; }
+
+function txt(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+function F(fid) { return /databases/$(db)/documents/fallas/$(fid); }
+function EVT(fid, n) { return /databases/$(db)/documents/fallas/$(fid)/eventos/$('EVT-' + string(n)); }
+function EVI(fid, vid) { return /databases/$(db)/documents/fallas/$(fid)/evidencias/$(vid); }
+function OT(id) { return /databases/$(db)/documents/mantenimientos/$(id); }
+function OS(id) { return /databases/$(db)/documents/ordenesCompra/$(id); }
+function sello(m) {
+  return m is map && m.keys().hasOnly(['texto', 'u', 't'])
+    && txt(m.texto, 1, 1000) && m.u == request.auth.uid && m.t == request.time;
+}
+function etapa(d) {            // explícita, o deducida de estado en fallas antiguas
+  let estado=d.get('estado','');
+  return d.get('etapa', estado=='reportada' ? 'registrada' : (estado=='aceptada' ? 'en_atencion' : 'descartada'));
+}
+function final(e) { return e in ['descartada', 'duplicada', 'cerrada']; }
+function coherente(d) {        // estado y etapa siempre concordantes (observación 1)
+  return (d.etapa in ['registrada', 'evaluada'] && d.estado == 'reportada')
+    || (d.etapa in ['en_atencion','verificada','cerrada'] && d.estado == 'aceptada')
+    || (d.etapa in ['descartada', 'duplicada'] && d.estado == 'descartada');
+}
+function pendienteAutorizacion(d) { return d.get('evaluacion', {}).get('autorizacionRequerida', false) == true && !acreditada(d); }
+function sinDuplicados(l) { return l.toSet().size() == l.size(); }
+
+// ---------- Validaciones de contenido ----------
+function objetivoValido(d) {
+  let b = d.get('bienIds', []); let e = d.get('espacioId', null); let x = d.get('elementoTexto', null);
+  return b is list && b.size() <= 50 && sinDuplicados(b)
+    && d.get('bienId',null)==(b.size()==1?b[0]:null)
+    && ((b.size() > 0 && e == null && x == null)
+     || (b.size() == 0 && e is string && x == null && documentoActivo(/databases/$(db)/documents/espacios/$(e)))
+     || (b.size() == 0 && e == null && txt(x, 1, 200)));
+}function ubicacionValida(d) {
+  let ue = d.get('ubicacionEspacioId', null); let ut = d.get('ubicacionTexto', null);
+  return (ue != null || ut != null) && (ut == null || txt(ut, 1, 200))
+    && (ue == null || (ue is string && documentoActivo(/databases/$(db)/documents/espacios/$(ue))))
+    && (ut != null || get(/databases/$(db)/documents/espacios/$(ue)).data.nivel == 'ambiente');
+}function evaluacionForma(d) {
+  let e = d.evaluacion; let costo = d.get('costoEstimado', 0);
+  return e is map
+    && e.keys().hasOnly(['diagnostico','procede','ejecutor','proveedorId','cobertura','contratoId',
+                         'garantia','notaGarantia','autorizacionRequerida','motivos','u','t','especialidad','subcategoria'])
+    && txt(e.diagnostico, 1, 1000) && e.procede is bool
+    && e.ejecutor in ['interno', 'proveedor'] && e.cobertura in ['contrato', 'fuera_contrato', 'sin_contrato']
+    && (e.cobertura != 'contrato' || e.get('contratoId', null) is string)
+    && e.garantia in ['vigente', 'no_aplica'] && (e.get('notaGarantia', null) == null || txt(e.notaGarantia, 0, 500))
+    && e.autorizacionRequerida is bool && e.motivos is list
+    && e.motivos.hasOnly(['gasto', 'impacto', 'fuera_alcance', 'seguridad'])
+    && (!e.autorizacionRequerida || e.motivos.size() > 0)
+    && (e.get('especialidad', null) == null || txt(e.especialidad, 1, 80))
+    && (e.get('subcategoria', null) == null || txt(e.subcategoria, 1, 80))
+    && costoValido(costo)
+    // autorización forzada
+    && (!((e.ejecutor == 'proveedor' && e.cobertura != 'contrato') || (e.ejecutor == 'interno' && costo > 0))
+        || (e.autorizacionRequerida && e.motivos.hasAny(['gasto'])))
+    && e.u is string && e.t is timestamp
+    // Crítica exige medidas inmediatas registradas
+    && (d.prioridad != 'critica' || (d.get('medidasInmediatas', null) != null && esFecha(d.get('plazo',''))));
+}function evaluacionValida(d) { return evaluacionForma(d) && d.evaluacion.u==request.auth.uid && d.evaluacion.t==request.time; }
+function preparadaValida(p) {
+  return p is map && p.keys().hasOnly(['fechaProg','descripcion','ejecutor','proveedorId','personaId','tecnico','costoEstimado','u','t'])
+    && esFecha(p.fechaProg) && txt(p.descripcion, 1, 1000) && p.ejecutor in ['interno', 'proveedor']
+    && costoValido(p.get('costoEstimado', 0))
+    && p.u == request.auth.uid && p.t == request.time;
+}function fallaNuevaValida(fid, d) {
+  return d.get('clase','')=='incidencia' && d.get('etapa','')=='registrada' && d.get('estado','')=='reportada'
+    && formaFallaNueva(fid,d);
+}
+// B-2: clasificación para reportes (tipo, especialidad, origen y referencia ADM opcional). Opcional para compatibilidad.
+function clasifValida(c) {
+  return c == null || (c is map && c.keys().hasOnly(['tipo','especialidad','origen','ref'])
+    && c.tipo in ['averia','dano','perdida','extraordinaria'] && c.origen in ['area','vigilancia','inspeccion','proveedor','administracion']
+    && txt(c.especialidad, 1, 80) && (c.get('ref', null) == null || txt(c.ref, 1, 60)));
+}
+function formaFallaNueva(fid,d) {
+  return d.keys().hasOnly(['clase','etapa','estado','texto','prioridad','plazo','respuestaHasta',
+      'bienIds','bienId','espacioId','elementoTexto','ubicacionEspacioId','ubicacionTexto',
+      'medidasInmediatas','u','t','mantenimientoIds','mantenimientoId','osIds','motivo',
+      'uResp','tResp','nEventos','nEvidencias','_m','areaSolicitanteId','clasif'])
+    && d.keys().hasAll(['clase','etapa','estado','texto','prioridad','plazo','u','t','nEventos','nEvidencias'])
+    && d.clase == 'incidencia' && d.etapa == 'registrada' && d.estado == 'reportada'
+    && d.u == request.auth.uid && d.t is string
+    && txt(d.texto, 1, 500) && d.prioridad in ['critica', 'alta', 'media', 'baja'] && esFecha(d.plazo)
+    && (d.get('respuestaHasta', null) == null || esFecha(d.respuestaHasta))
+    && (d.get('medidasInmediatas', null) == null || sello(d.medidasInmediatas))
+    && d.get('mantenimientoIds', []) == [] && d.get('osIds', []) == [] && d.get('mantenimientoId', null) == null
+    && d.get('uResp', null) == null && d.get('tResp', null) == null && d.get('motivo', '') == ''
+    && contadores(d) && d.nEvidencias == 0 && d.nEventos == 1
+    && objetivoValido(d) && ubicacionValida(d)
+    && (d.get('areaSolicitanteId',null)==null || areaSolicitanteActiva(d.areaSolicitanteId))
+    && clasifValida(d.get('clasif',null))
+    && coherente(d)
+    && !exists(EVT(fid, 1)) && getAfter(EVT(fid, 1)).data.accion == 'registro';
+}
+// ---------- Referencias contractuales de la evaluación (condición complementaria 2) ----------
+// Fecha de Lima (UTC−5, sin horario de verano) en formato AAAA-MM-DD, para comparar con la vigencia
+function dos(n) { return (n < 10 ? '0' : '') + string(n); }
+function hoyLimaDesde(instante) {
+ let t=instante-duration.value(5,'h');
+ return string(t.year())+'-'+dos(t.month())+'-'+dos(t.day());
+}
+function hoyLima() { return hoyLimaDesde(request.time); }
+function contratoVigentePara(e) {
+ let c=get(/databases/$(db)/documents/contratos/$(e.contratoId)).data;
+ let hoy=hoyLima();
+ return c is map && c.get('_del',false)==false && c.get('activo',true)!=false
+  && c.proveedorId==e.proveedorId && esFecha(c.vigenciaDesde) && esFecha(c.vigenciaHasta)
+  && c.vigenciaDesde<=hoy && c.vigenciaHasta>=hoy;
+}
+function contratoCoherente(e) {
+ let proveedor=e.get('proveedorId',null);
+ return (proveedor==null || documentoActivo(/databases/$(db)/documents/proveedores/$(proveedor)))
+  && (e.ejecutor!='proveedor' || proveedor is string)
+  && (e.cobertura!='contrato' || contratoVigentePara(e));
+}
+
+// ---------- Fidelidad de prev y despues (condición complementaria 4) ----------
+// prev y despues contienen exactamente los campos modificados (más «etapa» si cambia),
+// con su valor anterior real y su valor nuevo real. Campos ausentes = null.
+// La tabla cerrada de accionValida restringe k a estos campos. Para cada acción
+// se comparan TODOS sus campos posibles; igualdad exacta de claves impide omisiones.
+function igual(a,b,e,c,cambios) {
+ return !cambios.hasAny([c]) || (e.prev.get(c,null)==a.get(c,null) && e.despues.get(c,null)==b.get(c,null));
+}
+function camposFieles(a,b,e,cambios) {
+ return e.accion=='area_solicitante' ? igual(a,b,e,'areaSolicitanteId',cambios)
+ : e.accion=='autorizacion' ? igual(a,b,e,'autorizacion',cambios)
+ : e.accion=='verificacion' ? igual(a,b,e,'verificacion',cambios)
+ : e.accion=='conformidad' ? (igual(a,b,e,'conformidad',cambios) && igual(a,b,e,'cierre',cambios) && igual(a,b,e,'verificacion',cambios))
+ : e.accion=='reapertura' ? (igual(a,b,e,'ciclo',cambios) && igual(a,b,e,'plazo',cambios) && igual(a,b,e,'otDesdeCiclo',cambios) && igual(a,b,e,'verificacion',cambios) && igual(a,b,e,'conformidad',cambios) && igual(a,b,e,'cierre',cambios) && igual(a,b,e,'urgencia',cambios) && igual(a,b,e,'autorizacion',cambios))
+ : e.accion=='emision_ot_urgente' ? (igual(a,b,e,'mantenimientoIds',cambios) && igual(a,b,e,'mantenimientoId',cambios) && igual(a,b,e,'urgencia',cambios))
+ : e.accion=='plazo' ? (igual(a,b,e,'plazo',cambios))
+ : e.accion=='primera_respuesta' ? (igual(a,b,e,'primeraRespuesta',cambios))
+ : e.accion=='medidas_inmediatas' ? (igual(a,b,e,'medidasInmediatas',cambios))
+ : e.accion=='evidencia' ? (igual(a,b,e,'nEvidencias',cambios))
+ : e.accion=='evaluacion' ? (igual(a,b,e,'evaluacion',cambios) && igual(a,b,e,'prioridad',cambios) && igual(a,b,e,'responsableId',cambios) && igual(a,b,e,'costoEstimado',cambios) && igual(a,b,e,'areaGastoId',cambios) && igual(a,b,e,'respuestaHasta',cambios))
+ : e.accion=='preparacion' ? (igual(a,b,e,'intervencionPreparada',cambios))
+ : e.accion=='emision_ot' ? (igual(a,b,e,'mantenimientoIds',cambios) && igual(a,b,e,'mantenimientoId',cambios))
+ : e.accion=='ot_adicional' ? (igual(a,b,e,'mantenimientoIds',cambios) && igual(a,b,e,'mantenimientoId',cambios))
+ : e.accion=='os' ? (igual(a,b,e,'osIds',cambios))
+ : e.accion=='descarte' ? (igual(a,b,e,'estado',cambios) && igual(a,b,e,'motivo',cambios) && igual(a,b,e,'uResp',cambios) && igual(a,b,e,'tResp',cambios))
+ : e.accion=='duplicada' ? (igual(a,b,e,'estado',cambios) && igual(a,b,e,'motivo',cambios) && igual(a,b,e,'duplicadaDe',cambios) && igual(a,b,e,'uResp',cambios) && igual(a,b,e,'tResp',cambios))
+ : e.accion=='ubicacion' ? (igual(a,b,e,'ubicacionEspacioId',cambios) && igual(a,b,e,'ubicacionTexto',cambios))
+ : e.accion=='responsable' ? (igual(a,b,e,'responsableId',cambios)) : false;
+}
+function fidelidad(fid,a,b,e,cambios) {
+ let ea=etapa(a); let claves=ea==b.etapa?cambios:cambios.union(['etapa'].toSet());
+ return e.accion=='anulacion_evidencia'
+ ? (e.prev=={'anulada':false} && e.despues=={'anulada':true,'motivoAnulacion':getAfter(EVI(fid,e.evidenciaId)).data.motivoAnulacion})
+ : (e.get('prev',{}).keys().toSet()==claves && e.get('despues',{}).keys().toSet()==claves
+    && (ea==b.etapa || (e.prev.etapa==ea && e.despues.etapa==b.etapa))
+    && (!(e.accion in ['emision_ot','emision_ot_urgente']) ? true :
+      (igual(a,b,e,'estado',cambios) && igual(a,b,e,'uResp',cambios) && igual(a,b,e,'tResp',cambios))));
+ // Los valores de cada campo se comprueban en el evento nuevo obligatorio.
+}
+
+// ---------- Tabla acción → etapas → campos → rol (observación 2) ----------
+// k = claves modificadas, sin contadores, metadatos ni la etapa (la etapa se controla aparte)
+function k(a, b) { return b.diff(a).affectedKeys().difference(['nEventos', '_m', 'etapa'].toSet()); }
+function soloUno(a, b, campo) { return k(a, b).size() == 1 && k(a, b).hasOnly([campo]); }
+function adicionOTValida(fid,a,b,e,cambios) { let anterioresOT=listaOT(a,fid); return cambios.hasAny(['mantenimientoIds']) && cambios.hasOnly(['mantenimientoIds', 'mantenimientoId'])
+          && b.mantenimientoIds.size() == anterioresOT.size() + 1 && b.mantenimientoIds.size() <= 50
+          && (anterioresOT.size()==0 || b.mantenimientoIds[0:anterioresOT.size()] == anterioresOT)   // orden intacto
+          && sinDuplicados(b.mantenimientoIds)
+          && e.refId == b.mantenimientoIds[b.mantenimientoIds.size() - 1]
+          && !exists(OT(e.refId)) && getAfter(OT(e.refId)).data.fallaId == fid
+          && (b.mantenimientoId==b.mantenimientoIds[0] && (a.get('mantenimientoId',null)==null || b.mantenimientoId==a.mantenimientoId)); }
+function accionValida(fid, a, b, e, cambios, rol) {
+  let ea = etapa(a); let eb = b.etapa; let acc = e.get('accion','');
+  // El operador condicional evalúa exclusivamente la acción seleccionada.
+  return (rol=='tecnico' ? acc in ['primera_respuesta','medidas_inmediatas','evidencia'] : rol in ['admin','encargado','usuario']) && ((acc in ['area_solicitante','autorizacion','verificacion','conformidad','reapertura'] || (acc=='emision_ot_urgente' && ciclo(a)>1))
+  ? n3Accion(fid,a,b,e,cambios,rol)
+  : acc == 'plazo' ? (ea == eb && !final(ea) && soloCampo(cambios, 'plazo') && esFecha(b.plazo))
+  : acc == 'primera_respuesta' ? (ea == eb && !final(ea) && soloCampo(cambios, 'primeraRespuesta')
+      && a.get('primeraRespuesta', null) == null && sello(b.primeraRespuesta))
+  : acc == 'medidas_inmediatas' ? (ea == eb && !final(ea) && soloCampo(cambios, 'medidasInmediatas')
+      && a.get('medidasInmediatas', null) == null && sello(b.medidasInmediatas))
+  : acc == 'evidencia' ? (ea == eb && soloCampo(cambios, 'nEvidencias') && b.nEvidencias == a.get('nEvidencias', 0) + 1
+      && b.nEvidencias <= 100 && e.evidenciaId == 'EV-' + string(b.nEvidencias) && !exists(EVI(fid, e.evidenciaId))
+      && getAfter(EVI(fid, e.evidenciaId)).data.anulada == false)
+  : (rol=='admin' && (
+  acc == 'anulacion_evidencia' ? (ea == eb && cambios.size() == 0 && e.evidenciaId is string
+      && get(EVI(fid, e.evidenciaId)).data.anulada == false && getAfter(EVI(fid, e.evidenciaId)).data.anulada == true)
+  : acc == 'evaluacion' ? (ea in ['registrada', 'evaluada'] && eb == 'evaluada' && cambios.hasAny(['evaluacion'])
+      && cambios.hasOnly(['evaluacion', 'prioridad', 'responsableId', 'costoEstimado', 'areaGastoId', 'respuestaHasta'])
+      && evaluacionValida(b) && b.prioridad in ['critica', 'alta', 'media', 'baja']
+      && (b.get('responsableId', null) == null || b.responsableId is string)
+      && (b.get('areaGastoId', null) == null || b.areaGastoId is string)
+      && (b.get('respuestaHasta', null) == null || esFecha(b.respuestaHasta))
+      && !(a.get('evaluacion',{}).get('autorizacionRequerida',false)==true
+      && b.evaluacion.autorizacionRequerida==false))
+  : acc == 'preparacion' ? (ea == 'evaluada' && eb == 'evaluada' && soloCampo(cambios, 'intervencionPreparada')
+      && b.evaluacion.procede == true && preparadaValida(b.intervencionPreparada))
+  : acc in ['emision_ot','emision_ot_urgente'] ? (ea == 'evaluada' && eb == 'en_atencion'
+      && b.evaluacion.procede == true && (acc=='emision_ot' ? !pendienteAutorizacion(b) : urgenciaValida(a,b))
+      && cambios.hasOnly(acc=='emision_ot'?['estado', 'mantenimientoIds', 'mantenimientoId', 'uResp', 'tResp']:['estado', 'mantenimientoIds', 'mantenimientoId', 'uResp', 'tResp','urgencia'])
+      && a.get('mantenimientoIds', []).size() == 0 && a.get('mantenimientoId',null)==null
+      && a.get('osIds', []).size() == 0 && b.mantenimientoIds.size() >= 1 && b.mantenimientoIds.size() <= 50
+      && sinDuplicados(b.mantenimientoIds) && b.mantenimientoIds[0] == 'OT-' + fid + '-1'
+      && b.mantenimientoIds[b.mantenimientoIds.size() - 1] == 'OT-' + fid + '-' + string(b.mantenimientoIds.size())
+      && b.mantenimientoId == b.mantenimientoIds[0] && e.refId==b.mantenimientoIds && b.uResp == request.auth.uid
+      && (b.get('elementoTexto', null) == null || b.get('ubicacionEspacioId', null) != null))
+  : acc == 'ot_adicional' ? (ea == 'en_atencion' && eb == 'en_atencion' && !pendienteAutorizacion(b) && adicionOTValida(fid,a,b,e,cambios))
+  : acc == 'os' ? (ea == 'en_atencion' && eb == 'en_atencion' && !pendienteAutorizacion(b)
+      && soloCampo(cambios, 'osIds') && b.osIds.size() == a.get('osIds', []).size() + 1 && b.osIds.size() <= 50
+      && (a.get('osIds',[]).size()==0 || b.osIds[0:a.get('osIds', []).size()] == a.get('osIds', []))
+      && sinDuplicados(b.osIds) && e.refId == b.osIds[b.osIds.size() - 1] && !exists(OS(e.refId))
+      && getAfter(OS(e.refId)).data.fallaId == fid)
+  : acc == 'descarte' ? (ea == 'evaluada' && eb == 'descartada' && b.evaluacion.procede == false
+      && cambios.hasOnly(['estado', 'motivo', 'uResp', 'tResp']) && txt(b.motivo, 1, 1000)
+      && b.uResp == request.auth.uid)
+  : acc == 'duplicada' ? (ea == 'evaluada' && eb == 'duplicada' && b.evaluacion.procede == false
+      && cambios.hasOnly(['estado', 'motivo', 'duplicadaDe', 'uResp', 'tResp']) && txt(b.motivo, 1, 1000)
+      && b.duplicadaDe is string && b.duplicadaDe != fid && exists(F(b.duplicadaDe)) && b.uResp == request.auth.uid)
+  : acc == 'ubicacion' ? (ea == eb && !final(ea) && cambios.size() > 0
+      && cambios.hasOnly(['ubicacionEspacioId', 'ubicacionTexto']) && ubicacionValida(b))
+  : acc == 'responsable' ? (ea == eb && !final(ea) && soloCampo(cambios, 'responsableId') && b.responsableId is string)
+  : false)));
+}
+
+function actualizarIncidencia(fid,a,b) {
+ let ruta=EVT(fid,b.get('nEventos',0)); let e=getAfter(ruta).data; let cambios=k(a,b); let p=perfil();
+ return a.get('clase','incidencia')=='incidencia' && contadores(b)
+  && b.nEventos==a.get('nEventos',0)+1 && !exists(ruta)
+  && b.etapa is string && coherente(b) && accionValida(fid,a,b,e,cambios,p.rol) && fidelidad(fid,a,b,e,cambios);
+ // El padre valida las claves y etapa; el evento nuevo obligatorio valida TODOS los valores.
+}
+function referenciasEmision(fid,d) {
+ let ultimo=d.mantenimientoIds[d.mantenimientoIds.size()-1]; let ruta=OT(ultimo);
+ return !exists(ruta) && getAfter(ruta).data.fallaId==fid;
+}
+function contenidoEvento(fid,d,antes,despues,acc) {
+ return acc=='registro'
+  ? (despues.get('areaSolicitanteId',null)==null
+    ? (!('prev' in d) && !('despues' in d))
+    : (d.get('prev',{})=={'areaSolicitanteId':null} && d.get('despues',{})=={'areaSolicitanteId':despues.areaSolicitanteId}))
+  : acc=='conformidad' ? respaldoConformidad(fid,antes,despues.conformidad)
+  : acc=='evaluacion'
+    ? contratoCoherente(despues.evaluacion)
+  : acc in ['emision_ot','emision_ot_urgente']
+    ? (contratoCoherente(despues.evaluacion) && evaluacionForma(despues) && referenciasEmision(fid,despues))
+  : true;
+}
+function eventoValido(fid,eid,d) {
+ let despues=getAfter(F(fid)).data; let antes=exists(F(fid))?get(F(fid)).data:null;
+ let acc=d.get('accion',''); let n=despues.get('nEventos',0);
+ return n is int && n>=1 && eid=='EVT-'+string(n)
+  && (antes==null ? (n==1 && acc=='registro') : (n==antes.get('nEventos',0)+1 && acc!='registro'))
+  && d.u==request.auth.uid && d.t==request.time && txt(d.detalle,1,2000)
+  && d.keys().hasOnly(['accion','detalle','u','t','prev','despues','refId','evidenciaId','motivo'])
+  && (acc in ['emision_ot','emision_ot_urgente','ot_adicional','os'] ? true : !('refId' in d))
+  && (!('motivo' in d) ? true : (acc in ['area_solicitante','reapertura'] && txt(d.motivo,1,500)))
+  && (acc in ['evidencia','anulacion_evidencia'] ? true : !('evidenciaId' in d))
+  && (acc=='registro' ? true : (antes!=null && (acc=='anulacion_evidencia' ? true : camposFieles(antes,despues,d,k(antes,despues)))))
+  && contenidoEvento(fid,d,antes,despues,acc);
+}
+
+// Conserva las mismas comprobaciones de anulación sin repetir cada lectura y su ruta.
+function anulacionEvidenciaValida(fid,vid,a,b) {
+ let antes=get(F(fid)).data; let despues=getAfter(F(fid)).data;
+ let evento=getAfter(EVT(fid,despues.nEventos)).data;
+ return a.anulada==false
+  && b.diff(a).affectedKeys().hasOnly(['anulada','motivoAnulacion','uAnul','tAnul'])
+  && b.anulada==true && txt(b.motivoAnulacion,1,500)
+  && b.uAnul==request.auth.uid && b.tAnul==request.time
+  && despues.nEventos==antes.get('nEventos',0)+1
+  && evento.accion=='anulacion_evidencia' && evento.evidenciaId==vid;
+}
+
+match /fallas/{fid} {
+  allow read: if activo();
+  allow create: if registraIncidencia() && fallaNuevaValida(fid, request.resource.data);
+  allow update: if activo() && actualizarIncidencia(fid,resource.data,request.resource.data);
+  allow delete: if false;
+
+  match /eventos/{eid} {
+    allow read: if activo();
+    allow create: if registraIncidencia() && eventoValido(fid,eid,request.resource.data);
+    allow update, delete: if false;
+  }
+  match /evidencias/{vid} {
+    allow read: if activo();
+    allow create: if registraIncidencia()
+      && request.resource.data.keys().hasOnly(['tipo','numero','fecha','enlace','descripcion','u','t','anulada'])
+      && request.resource.data.tipo in ['documento','acta','correo','informe','foto','otro']
+      && (request.resource.data.get('numero', null) == null || txt(request.resource.data.numero, 1, 100))
+      && (request.resource.data.get('fecha', null) == null || esFecha(request.resource.data.fecha))
+      && txt(request.resource.data.descripcion, 1, 500)
+      && (request.resource.data.get('enlace', null) == null
+          || (txt(request.resource.data.enlace, 9, 500) && request.resource.data.enlace.matches('^https://[^ ]+$')))
+      && request.resource.data.u == request.auth.uid && request.resource.data.t == request.time
+      && request.resource.data.anulada == false
+      && vid == 'EV-' + string(getAfter(F(fid)).data.nEvidencias)
+      && getAfter(F(fid)).data.nEvidencias == get(F(fid)).data.get('nEvidencias', 0) + 1;
+    // Anular: solo administrador, solo agrega cuatro campos, una vez,
+    // y solo la evidencia que nombra el evento creado en la misma operación (observación 4)
+    allow update: if admin() && anulacionEvidenciaValida(fid,vid,resource.data,request.resource.data);
+    allow delete: if false;
+  }
+}
+
+// N3. Los datos del ciclo se agregan sin migrar las fallas anteriores.
+function ciclo(d) { return d.get('ciclo',1); }
+function acreditada(d) {
+ let a=d.get('autorizacion',null); let ev=d.get('evaluacion',{});
+ return a is map && a.get('decision','')=='autorizada' && a.get('nivel','')=='identificado'
+  && a.get('ciclo',0)==ciclo(d) && a.get('evaluacionT',null)==ev.get('t',null);
+}
+function urgenciaVigente(d) { let u=d.get('urgencia',null); return u is map && u.get('ciclo',0)==ciclo(d); }
+function areaSolicitanteActiva(id) {
+ let a=get(/databases/$(db)/documents/areas/$(id)).data;
+ return id is string && a is map && a.get('activa',false)==true && !a.get('_del',false);
+}
+function selloCiclo(m,d) { return m.u==request.auth.uid && m.t==request.time && m.ciclo==ciclo(d); }
+function documentoAutorizacion(d,nivel) {
+ let numero=d.get('numero',null); let enlace=d.get('enlace',null); let fecha=d.get('fecha',null);
+ return d is map && d.keys().hasOnly(['tipo','numero','enlace','fecha']) && txt(d.tipo,1,100)
+  && (numero==null || txt(numero,1,100))
+  && (enlace==null || (txt(enlace,9,500) && enlace.matches('^https://[^ ]+$')))
+  && (nivel=='identificado' ? (fecha!=null && esFecha(fecha) && (numero!=null || enlace!=null))
+    : (fecha==null || esFecha(fecha)));
+}
+function autorizacionValida(a,b) {
+ let d=b.autorizacion; let ea=etapa(a);
+ return ((ea=='evaluada' && ciclo(a)==1) || (ea=='en_atencion' && ciclo(a)>1) || (ea in ['en_atencion','verificada'] && urgenciaVigente(a)))
+  && a.evaluacion.procede && a.evaluacion.autorizacionRequerida && (ea=='evaluada' || !acreditada(a))
+  && d is map && d.keys().hasOnly(['decision','nivel','documento','motivo','regularizacion','ciclo','evaluacionT','u','t'])
+  && d.decision in ['autorizada','no_autorizada'] && d.nivel in ['declarado','identificado']
+  && selloCiclo(d,a) && d.evaluacionT==a.evaluacion.t && d.regularizacion==urgenciaVigente(a)
+  && (d.get('motivo',null)==null || txt(d.motivo,1,500))
+  && (d.decision!='no_autorizada' || txt(d.motivo,1,500)) && documentoAutorizacion(d.documento,d.nivel);
+}
+function urgenciaValida(a,b) {
+ let u=b.urgencia;
+ return a.get('clase','')=='incidencia' && a.prioridad=='critica' && a.evaluacion.procede
+  && pendienteAutorizacion(a) && !urgenciaVigente(a)
+  && ((etapa(a)=='evaluada' && ciclo(a)==1) || (etapa(a)=='en_atencion' && ciclo(a)>1))
+  && u is map && u.keys().hasOnly(['motivo','ciclo','u','t']) && selloCiclo(u,a) && txt(u.motivo,1,500);
+}
+function verificacionValida(a,b) {
+ let v=b.verificacion;
+ // No lee las hasta 50 OT: el estado terminal lo verifica la transacción de la app.
+ return v is map && v.keys().hasOnly(['resultado','observacion','otIds','evidenciaId','ciclo','u','t'])
+  && v.resultado in ['resuelto','no_resuelto'] && selloCiclo(v,a) && txt(v.observacion,1,1000)
+  && v.otIds==a.get('mantenimientoIds',[]) && areaSolicitanteActiva(a.areaSolicitanteId)
+  && (v.get('evidenciaId',null)==null || v.evidenciaId is string)
+  && ((v.resultado=='no_resuelto' && b.etapa=='en_atencion')
+   || (v.resultado=='resuelto' && b.etapa=='verificada' && v.otIds.size()>0 && v.otIds.size()<=50 && sinDuplicados(v.otIds)
+    && (ciclo(a)==1 || v.otIds.size()>a.get('otDesdeCiclo',0))));
+}
+function respaldoConformidad(fid,a,c) {
+ let p=get(/databases/$(db)/documents/personas/$(c.personaId)).data;
+ let e=get(EVI(fid,c.evidenciaId)).data;
+ return c.areaId==a.areaSolicitanteId && areaSolicitanteActiva(a.areaSolicitanteId)
+  && p is map && p.get('activa',false)==true && !p.get('_del',false) && p.get('unidaCon',null)==null
+  && p.get('areas',[]).hasAny([a.areaSolicitanteId])
+  && e is map && e.get('anulada',true)==false && e.tipo in ['acta','correo'] && esFecha(e.fecha)
+  && (txt(e.get('numero',''),1,100) || (txt(e.get('enlace',''),9,500) && e.enlace.matches('^https://[^ ]+$')))
+  && e.fecha>=hoyLimaDesde(a.verificacion.t) && e.fecha<=hoyLima()
+  && e.t>=a.verificacion.t;
+}
+function conformidadValida(fid,a,b) {
+ let c=b.conformidad; let v=a.get('verificacion',{});
+ return v is map && v.resultado=='resuelto' && v.ciclo==ciclo(a)
+  && c is map && c.keys().hasOnly(['resultado','personaId','areaId','evidenciaId','observacion','motivo','ciclo','u','t'])
+  && c.resultado in ['conforme','no_conforme'] && selloCiclo(c,a)
+  && txt(c.observacion,1,1000) && c.personaId is string && c.evidenciaId is string
+  && (c.get('motivo',null)==null || txt(c.motivo,1,500))
+  && ((c.resultado=='conforme' && b.etapa=='cerrada' && !(urgenciaVigente(a) && !acreditada(a))
+    && b.cierre is map && b.cierre.keys().hasOnly(['ciclo','u','t']) && selloCiclo(b.cierre,a) && b.cierre.t==c.t)
+   || (c.resultado=='no_conforme' && b.etapa=='en_atencion' && b.verificacion==null && txt(c.motivo,1,500)))
+;
+ // El respaldo se comprueba íntegro en el evento nuevo obligatorio de conformidad.
+}
+function n3Accion(fid,a,b,e,cambios,rol) {
+ let ea=etapa(a); let eb=b.etapa; let acc=e.get('accion','');
+ return a.get('clase','')=='incidencia' && (
+  acc=='area_solicitante' ? (ea==eb && ea in ['registrada','evaluada','en_atencion']
+   && soloCampo(cambios,'areaSolicitanteId') && a.get('conformidad',null)==null && a.get('verificacion',null)==null
+   && (a.get('areaSolicitanteId',null)==null ? !('motivo' in e) : (rol=='admin' && ciclo(a)==1 && txt(e.get('motivo',''),1,500)))
+   && areaSolicitanteActiva(b.areaSolicitanteId))
+  : acc=='conformidad' ? (ea=='verificada' && cambios.hasAny(['conformidad'])
+   && cambios.hasOnly(['conformidad','cierre','verificacion'])
+   && (b.conformidad.resultado=='conforme' ? (b.get('verificacion',null)==a.verificacion && cambios.hasAny(['cierre'])) : !cambios.hasAny(['cierre']))
+   && conformidadValida(fid,a,b))
+  : (rol=='admin' && (
+   acc=='autorizacion' ? (ea==eb && soloCampo(cambios,'autorizacion') && autorizacionValida(a,b))
+   : acc=='verificacion' ? (ea=='en_atencion' && soloCampo(cambios,'verificacion') && verificacionValida(a,b))
+   : acc=='reapertura' ? (ea=='cerrada' && eb=='en_atencion'
+    && cambios.hasOnly(['ciclo','plazo','otDesdeCiclo','verificacion','conformidad','cierre','urgencia','autorizacion'])
+    && b.ciclo is int && b.ciclo==ciclo(a)+1 && b.otDesdeCiclo==a.get('mantenimientoIds',[]).size()
+    && esFecha(b.plazo) && b.plazo>=hoyLima() && txt(e.get('motivo',''),1,500)
+    && b.verificacion==null && b.conformidad==null && b.cierre==null && b.urgencia==null && b.autorizacion==null)
+   : acc=='emision_ot_urgente' ? (ea=='en_atencion' && eb=='en_atencion' && ciclo(a)>1
+    && cambios.hasOnly(['mantenimientoIds','mantenimientoId','urgencia']) && urgenciaValida(a,b)
+    && adicionOTValida(fid,a,b,e,cambios.difference(['urgencia'].toSet())))
+   : false)));
+}
+
+// ---------- OT y OS: regla propia con los MISMOS permisos de hoy más la guarda (observación 3) ----------
+function urgenciaPermiteOT(fid,f) {
+ let evento=getAfter(EVT(fid,f.get('nEventos',0))).data;
+ return evento.get('accion','')=='emision_ot_urgente' && evento.get('t',null)==request.time;
+}
+function intervencionLigada(col,id,fid) {
+ let f=getAfter(F(fid)).data;
+ return f.get('estado','')=='aceptada'
+  && (f.get('clase','')=='incidencia' ? etapa(f)=='en_atencion' : true)
+  && (!pendienteAutorizacion(f) ? true : (col=='mantenimientos' && f.get('clase','')=='incidencia'
+    && f.get('prioridad','')=='critica' && urgenciaVigente(f)
+    && (request.method=='update' ? true : urgenciaPermiteOT(fid,f))))
+  && (col=='mantenimientos'
+    ? (f.get('mantenimientoIds',[]).hasAny([id]) || f.get('mantenimientoId',null)==id || (request.method=='update' && id=='OT-'+fid))
+    : f.get('osIds',[]).hasAny([id]));
+}
+function guardaIntervencion(col, id) {
+ let fid=request.resource.data.get('fallaId',null);
+ let fallaAntes=request.method=='create' ? null : resource.data.get('fallaId',null);
+ return (request.method=='create' || fid==fallaAntes)
+  && (fid==null ? true : intervencionLigada(col,id,fid));
+}
+match /mantenimientos/{mid} {
+  allow read: if activo();
+  allow create, update: if puedeEscribir() && guardaIntervencion('mantenimientos', mid);
+  allow delete: if puedeEscribir(); // del() exige escritura; Técnico/Consulta excluidos
+}
+match /ordenesCompra/{oid} {
+  allow read: if activo();
+  allow create: if puedeEscribir() && (esAdmin() || (request.resource.data.get('estado','')=='borrador' && request.resource.data.get('fallaId',null)==null))
+    && guardaIntervencion('ordenesCompra', oid);
+  allow update: if puedeEscribir() && (esAdmin() || (resource.data.get('estado','')=='borrador' && request.resource.data.get('estado','')=='borrador'
+      && resource.data.get('fallaId',null)==null && request.resource.data.get('fallaId',null)==null))
+    && (resource.data.get('estado','')=='borrador' || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fallaId','clase','fecha','proveedorId','areaId','items','noAfectoIgv','subtotal','igv','total','condiciones','observaciones','mantenimientoId','visitaId','contratoId','anexo','cotizacion']))
+    && guardaIntervencion('ordenesCompra', oid);
+  allow delete: if esAdmin(); // ocPermiso(id,null)
+}
+
     match /usuarios/{uid} {
       allow read: if signed() && (request.auth.uid == uid || activo());
       allow create: if signed() && request.auth.uid == uid
         && request.resource.data.activo == false && request.resource.data.rol == 'usuario'
         && request.resource.data.keys().hasOnly(['nombre', 'email', 'activo', 'rol', 'creado']);
-      allow update: if admin() && request.auth.uid != uid;
+      allow update: if esAdmin() && request.auth.uid != uid
+        && (request.resource.data.rol in ['admin','encargado','tecnico','consulta']
+          || (request.resource.data.rol=='usuario' && resource.data.rol=='usuario'
+            && !(resource.data.activo==false && request.resource.data.activo==true)));
       allow delete: if false;
     }
     match /tomas/{tid} {
       allow read: if activo();
       allow create: if admin() && (!anual(request.resource.data) ||
         (formaAnual(request.resource.data) && viva(request.resource.data)));
-      allow update: if activo() && (adminToma(resource.data, request.resource.data)
+      allow update: if escritorToma() && (adminToma(resource.data, request.resource.data)
         || usuarioToma(resource.data, request.resource.data));
       allow delete: if false;
       match /conteos/{bid} {
         allow read: if activo();
-        allow create, update: if activo() && conteoEditable(tid, bid)
+        allow create, update: if escritorToma() && conteoEditable(tid, bid)
           && (request.resource.data.get('_del', false) == true || (
             request.resource.data.u == request.auth.uid && request.resource.data.r in ['Encontrado', 'Por conciliar', 'No localizado']
           ));
@@ -231,14 +702,228 @@ service cloud.firestore {
     }
     match /bienes/{bid} {
       allow read: if activo();
-      allow create: if activo() && (admin() || !request.resource.data.keys().hasAny(['registroDuplicado', 'regularizacionCodigo']))
+      allow create: if escritorToma() && (admin() || !request.resource.data.keys().hasAny(['registroDuplicado', 'regularizacionCodigo']))
         && invPermitida(bid, request.resource.data.get('inv', null));
-      allow update: if activo() && fichaEditable(bid, resource.data, request.resource.data);
+      allow update: if escritorToma() && fichaEditable(bid, resource.data, request.resource.data);
       allow delete: if false;
     }
-    // Evita que una regla general anule las protecciones de tomas y fichas.
-    match /{col}/{rest=**} {
-      allow read, write: if col != 'usuarios' && col != 'tomas' && col != 'bienes' && activo();
+    // AUD-03: rutas declaradas. No hay permiso residual para colecciones desconocidas.
+    match /espacios/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /areas/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /personas/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /tiposBien/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /proveedores/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /planesPreventivos/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /presupuestos/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /contratos/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /conciliacionNotas/{id} { allow read: if activo(); allow write: if esAdmin(); }
+    match /registrosContables/{id} {
+      allow read: if activo(); allow write: if esAdmin();
+      match /partes/{n} { allow read: if activo(); allow write: if esAdmin(); }
     }
+    match /informesInventario/{id} {
+      allow read: if activo(); allow create: if esAdmin();
+      // Excepción aprobada: solo agregar la aprobación; números y anexo fijos.
+      allow update: if esAdmin() && resource.data.get('aprobacion',null)==null
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['aprobacion','_m'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['_m']) || request.resource.data._m==request.time)
+        && request.resource.data.aprobacion.keys().hasAll(['u','nombre','fecha'])
+        && request.resource.data.aprobacion.keys().hasOnly(['u','nombre','fecha'])
+        && request.resource.data.aprobacion.u==request.auth.uid
+        && request.resource.data.aprobacion.nombre is string && request.resource.data.aprobacion.fecha is string;
+      allow delete: if false;
+      match /partes/{n} { allow read: if activo(); allow create: if esAdmin(); allow update, delete: if false; }
+    }
+    match /sistemas/{id} { allow read: if activo(); allow create, update: if puedeEscribir(); allow delete: if false; }
+    match /equipos/{id} { allow read: if activo(); allow write: if puedeEscribir(); }
+    match /visitas/{id} { allow read: if activo(); allow create: if esAdmin(); allow update: if puedeEscribir(); allow delete: if false; }
+    match /planos/{id} { allow read: if activo(); allow write: if escritorToma(); }
+    match /dudas/{id} { allow read: if activo(); allow write: if escritorToma(); }
+
+    // Excepción de listas: seis claves conocidas, prefijo intacto, <=10 altas en total.
+    function listasIniciales() {
+      return {'unidadCompra':['Gbl','Und','Servicio','Mes','Kg','m','m²','Juego'],
+        'formaPago':['Contado','50 % adelanto','Crédito'],'plazoPago':['Inmediato','7 días','15 días','30 días'],
+        'lugarEntrega':['Av. Petit Thouars 991 – Almacén'],'plazoEntrega':['Inmediato','7 días','15 días'],
+        'especialidad':['Sistema HVAC','Electricidad','Ascensores','Gasfitería']};
+    }
+    function listaValoresNuevos(v,n) {
+      return (n<1 || txt(v[0],1,200)) && (n<2 || txt(v[1],1,200))
+        && (n<3 || txt(v[2],1,200)) && (n<4 || txt(v[3],1,200))
+        && (n<5 || txt(v[4],1,200)) && (n<6 || txt(v[5],1,200))
+        && (n<7 || txt(v[6],1,200)) && (n<8 || txt(v[7],1,200))
+        && (n<9 || txt(v[8],1,200)) && (n<10 || txt(v[9],1,200));
+    }
+    function listaAgrega(a,b) {
+      let na=a.size(); let n=b.size()-na;
+      return a is list && b is list && n>=0 && n<=10
+        && (na==0 || b[0:na]==a)
+        && b.toSet().size()-a.toSet().size()==n;
+    }
+    function listasSoloAgrega() {
+      let base=listasIniciales(); let a=request.method=='create'?base:resource.data; let b=request.resource.data;
+      let u=a.get('unidadCompra',base.unidadCompra); let f=a.get('formaPago',base.formaPago);
+      let p=a.get('plazoPago',base.plazoPago); let l=a.get('lugarEntrega',base.lugarEntrega);
+      let e=a.get('plazoEntrega',base.plazoEntrega); let s=a.get('especialidad',base.especialidad);
+      let nuevos=b.unidadCompra.removeAll(u).concat(b.formaPago.removeAll(f)).concat(b.plazoPago.removeAll(p)).concat(b.lugarEntrega.removeAll(l)).concat(b.plazoEntrega.removeAll(e)).concat(b.especialidad.removeAll(s));
+      return b.keys().hasOnly(['unidadCompra','formaPago','plazoPago','lugarEntrega','plazoEntrega','especialidad','_m'])
+        && a.keys().hasOnly(['unidadCompra','formaPago','plazoPago','lugarEntrega','plazoEntrega','especialidad','_m'])
+        && b.get('_m',request.time)==request.time
+        && (b.unidadCompra==u || listaAgrega(u,b.unidadCompra)) && (b.formaPago==f || listaAgrega(f,b.formaPago)) && (b.plazoPago==p || listaAgrega(p,b.plazoPago))
+        && (b.lugarEntrega==l || listaAgrega(l,b.lugarEntrega)) && (b.plazoEntrega==e || listaAgrega(e,b.plazoEntrega)) && (b.especialidad==s || listaAgrega(s,b.especialidad))
+        && nuevos.size()>=1 && nuevos.size()<=10 && listaValoresNuevos(nuevos,nuevos.size());
+    }
+    function configAdmin(id) {
+      return id in ['secuenciaOrdenes','formatoOrdenes','controlContratos','cierreInventario','activoAlias','crPrioridad','sistemasCategorias','formato71','listasInactivas','llavesRotulos','clasifIncidencias']
+        || id.matches('^(activo-alias-prev-|toma-r1-|toma-r3-|toma-eliminada-|v3-etiquetas-).*');
+    }
+    function configEscritor(id) {
+      return id in ['agrupadores','gruposBienes','etiquetasSecuencia','cuadrantes','ubicacionesV3','responsablesCR']
+        || id.matches('^(agrupador-evento-|grupo-evento-|lote-|toma-r4-|toma-r5-).*');
+    }
+    match /config/{id} {
+      allow read: if activo();
+      allow write: if id!='listas' && ((configAdmin(id) && esAdmin()) || (configEscritor(id) && puedeEscribir()));
+      allow create, update: if id=='listas' && (esAdmin() || (esEncargado() && listasSoloAgrega()));
+      allow delete: if id=='listas' && esAdmin();
+    }
+
+
+
+
+
+
+
+
+
+// L1: colecciones nuevas. No interviene en las validaciones E6/N2/N3/inventario.
+function l1Activo(c,id) {
+  let d=get(/databases/$(db)/documents/$(c)/$(id)).data;
+  return d.get('_del',false)==false && d.get('activo',true)!=false && d.get('activa',true)!=false && (c!='bienes' || d.get('etapa','en_uso')!='baja') && (c!='personas' || d.get('unidaCon',null)==null);
+}
+function l1Titular(v) {
+  return v==null || (v is map && (v.keys().hasOnly(['personaId']) && v.get('personaId',null) is string && l1Activo('personas',v.personaId)
+    || v.keys().hasOnly(['proveedorId','recibe']) && v.get('proveedorId',null) is string && txt(v.get('recibe',''),1,150) && l1Activo('proveedores',v.proveedorId)));
+}
+function l1IndiceId(k) {
+  let partes=k.codigo.split('-');
+  let n=k.codigo.matches('.*-C[1-9][0-9]*$') ? int(partes[partes.size()-1].replace('C','')) : 0;
+  return k.cerraduraId+'-I'+string(int(n / 50));
+}
+function l1Base(s) {return s is string && s.matches('^([A-Z]+-[A-Z]+-(PSO2|PSO1|PSS|P[1-6])-[0-9]{3,}|SID-[0-9]{4,})$');}
+function l1Datos(k) {
+  return k.keys().hasOnly(['codigo','base','cerraduraId','indiceId','descripcion','tipo','espacioId','bienId','notas','estado','titular','areaId','previsto','desde','vence','perdidaT','prueba','verificadaT','etiqueta','sinIdentificar','nMov','creado','u','op','_m'])
+    && l1Base(k.base) && k.codigo.matches('^'+k.base+'(-R[1-9][0-9]*)?(-C[1-9][0-9]*)?$')
+    && k.indiceId==l1IndiceId(k) && k.cerraduraId.matches('^'+k.base+'(-R[1-9][0-9]*)?$')
+    && txt(k.descripcion,1,300) && txt(k.notas,0,2000)
+    && k.tipo in ['Puerta','Mueble','Módulo de trabajo','Escritorio','Archivador','Gabinete','Equipo','CCTV','Vehículo','Candado','Por identificar','Otro']
+    && k.espacioId is string && (k.bienId==null || k.bienId is string) && (k.areaId==null || k.areaId is string)
+    && k.estado in ['disponible','asignada','prestada','perdida','baja']
+    && (k.sinIdentificar ? k.base.matches('^SID-[0-9]{4,}$') && k.etiqueta==null : !k.base.matches('^SID-.*') && k.etiqueta==k.codigo)
+    && k.u==request.auth.uid && txt(k.op,1,100) && k._m==request.time
+    && (k.desde==null || esFecha(k.desde)) && (k.vence==null || esFecha(k.vence))
+    && (!(k.estado in ['asignada','prestada']) || k.titular!=null && k.desde!=null && k.previsto==null)
+    && (k.estado!='prestada' || k.vence!=null && k.vence>=k.desde)
+    && (k.estado!='disponible' || k.titular==null && k.desde==null && k.vence==null)
+    && k.perdidaT==null && k.verificadaT==null && k.prueba==null;
+}
+function l1Referencias(a,b) {
+  return (a!=null && a.espacioId==b.espacioId || l1Activo('espacios',b.espacioId) && get(/databases/$(db)/documents/espacios/$(b.espacioId)).data.nivel=='ambiente')
+    && (b.bienId==null || a!=null && a.bienId==b.bienId || l1Activo('bienes',b.bienId))
+    && (b.areaId==null || a!=null && a.areaId==b.areaId || l1Activo('areas',b.areaId))
+    && (a!=null && a.titular==b.titular || l1Titular(b.titular))
+    && (a!=null && a.previsto==b.previsto || l1Titular(b.previsto));
+}
+function l1Codigo(id,a,b) {
+  let r=getAfter(/databases/$(db)/documents/cerraduras/$(b.indiceId)).data;
+  let c=getAfter(/databases/$(db)/documents/cerraduras/$(b.cerraduraId)).data;
+  return r.codigos.get(b.codigo,'')==id && c.estado=='activa';
+}
+function l1Permitido(a,b,acc) {
+  let cambios=b.diff(a).affectedKeys().difference(['nMov','u','op','_m'].toSet());
+  return (acc=='edicion' && puedeEscribir() && cambios.hasOnly(['descripcion','tipo','notas','espacioId','bienId','areaId','previsto'])
+    || acc=='entrega' && puedeEscribir() && a.estado=='disponible' && b.estado=='asignada' && cambios.hasOnly(['estado','titular','previsto','desde','vence']) && b.vence==null
+    || acc=='prestamo' && puedeEscribir() && a.estado=='disponible' && b.estado=='prestada' && cambios.hasOnly(['estado','titular','previsto','desde','vence'])
+    || acc=='extension' && puedeEscribir() && a.estado=='prestada' && cambios.hasOnly(['vence']) && b.vence>a.vence
+    || acc=='devolucion' && puedeEscribir() && a.estado in ['asignada','prestada'] && b.estado=='disponible' && cambios.hasOnly(['estado','titular','desde','vence'])
+    || acc=='perdida' && puedeEscribir() && a.estado in ['disponible','asignada','prestada'] && b.estado=='perdida' && b.perdidaT==request.time && cambios.hasOnly(['estado','perdidaT'])
+    || acc=='recuperacion' && puedeEscribir() && a.estado=='perdida' && b.estado=='disponible' && cambios.hasOnly(['estado','titular','desde','vence','perdidaT']) && b.perdidaT==null
+    || acc=='baja' && puedeEscribir() && a.estado!='baja' && b.estado=='baja' && cambios.hasOnly(['estado','titular','desde','vence'])
+    || acc=='cambio_cerradura' && puedeEscribir() && a.estado!='baja' && b.estado=='baja' && cambios.hasOnly(['estado','titular','desde','vence']) && getAfter(/databases/$(db)/documents/cerraduras/$(a.cerraduraId)).data.estado=='reemplazada'
+    || acc=='prueba' && (puedeEscribir() || esTecnico()) && a.estado!='baja' && cambios.hasOnly(['prueba','verificadaT']) && b.prueba.u==request.auth.uid && b.prueba.t==request.time && (b.prueba.resultado=='abre' ? b.verificadaT==request.time : b.verificadaT==a.verificadaT)
+    || acc=='verificacion' && (puedeEscribir() || esTecnico()) && a.estado!='baja' && cambios.hasOnly(['verificadaT']) && b.verificadaT==request.time
+    || acc=='etiqueta' && (puedeEscribir() || esTecnico()) && a.sinIdentificar==true && b.sinIdentificar==false && cambios.hasOnly(['codigo','base','cerraduraId','indiceId','etiqueta','sinIdentificar']));
+}
+function l1CamposCambio(a,b,acc) {
+  return (b.estado!='disponible' || b.titular==null && b.desde==null && b.vence==null)
+    && (!(b.estado in ['asignada','prestada']) || b.titular!=null && esFecha(b.desde) && b.previsto==null)
+    && (b.estado!='prestada' || esFecha(b.vence) && b.vence>=b.desde)
+    && (acc=='edicion' ? txt(b.descripcion,1,300) && txt(b.notas,0,2000) && b.tipo in ['Puerta','Mueble','Módulo de trabajo','Escritorio','Archivador','Gabinete','Equipo','CCTV','Vehículo','Candado','Por identificar','Otro'] && b.espacioId is string && (b.bienId==null || b.bienId is string) && (b.areaId==null || b.areaId is string)
+      : acc=='etiqueta' ? l1Base(b.base) && b.codigo.matches('^'+b.base+'(-R[1-9][0-9]*)?(-C[1-9][0-9]*)?$') && b.cerraduraId.matches('^'+b.base+'(-R[1-9][0-9]*)?$') && b.etiqueta==b.codigo && b.indiceId==l1IndiceId(b) && !b.base.matches('^SID-.*')
+      : acc=='prueba' ? b.prueba.keys().hasOnly(['resultado','nota','u','t']) && b.prueba.resultado in ['abre','no_abre','no_encontrada'] && txt(b.prueba.nota,0,500)
+      : true);
+}
+function l1Fidelidad(a,b,m) {
+  let campos=(a==null ? b.keys().toSet() : b.diff(a).affectedKeys()).difference(['nMov','u','op','_m','creado'].toSet());
+  let d=m.despues.diff(b);
+  return m.despues.keys().toSet()==campos && d.changedKeys().size()==0 && d.addedKeys().size()==0
+    && (a==null ? m.prev=={} : m.prev.keys().toSet()==campos && m.prev.diff(a).changedKeys().size()==0 && m.prev.diff(a).addedKeys().size()==0);
+}
+function l1Guardar(id,a,b) {
+  let m=getAfter(/databases/$(db)/documents/llaves/$(id)/movimientos/$('MOV-'+string(b.nMov))).data;
+  return (a==null ? l1Datos(b) : b.u==request.auth.uid && b._m==request.time && txt(b.op,1,100)) && l1Referencias(a,b)
+    && m.keys().hasOnly(['accion','detalle','prev','despues','u','t','op','llaveId','_m']) && m.llaveId==id && m.u==request.auth.uid && m.t==request.time && m.op==b.op && txt(m.detalle,1,1000)
+    && l1Fidelidad(a,b,m)
+    && (a==null ? puedeEscribir() && b.nMov==1 && b.creado==request.time && m.prev=={} && m.accion in ['alta','importacion','cambio_cerradura'] && l1Codigo(id,a,b)
+      : b.nMov is int && b.nMov==a.nMov+1 && b.creado==a.creado && l1Permitido(a,b,m.accion) && l1CamposCambio(a,b,m.accion) && (b.codigo==a.codigo && b.base==a.base && b.cerraduraId==a.cerraduraId || l1Codigo(id,a,b)));
+}
+match /llaves/{id} {
+  allow read: if activo();
+  allow create: if l1Guardar(id,null,request.resource.data);
+  allow update: if l1Guardar(id,resource.data,request.resource.data);
+  allow delete: if false;
+  match /movimientos/{mid} {
+    allow read: if activo();
+    allow create: if (puedeEscribir() || esTecnico())
+      && mid=='MOV-'+string(getAfter(/databases/$(db)/documents/llaves/$(id)).data.nMov)
+      && getAfter(/databases/$(db)/documents/llaves/$(id)).data._m==request.time
+      && request.resource.data.t==request.time && request.resource.data.u==request.auth.uid
+      && request.resource.data.llaveId==id
+      && request.resource.data.op==getAfter(/databases/$(db)/documents/llaves/$(id)).data.op;
+    allow update, delete: if false;
+  }
+}
+function l1Cerradura(id,a,b) {
+  let k=getAfter(/databases/$(db)/documents/llaves/$(b.ancla)).data;
+  return b.keys().hasOnly(['codigo','base','espacioId','bienId','estado','codigos','reemplazadaPor','motivoCambio','detalleCambio','ancla','u','op','_m'])
+    && b.codigo==id && l1Base(b.base) && id.matches('^'+b.base+'(-R[1-9][0-9]*)?$') && b.estado in ['activa','reemplazada']
+    && b.codigos is map && b.codigos.size()==0 && b.u==request.auth.uid && b._m==request.time && b.op==k.op && k._m==request.time
+    && (k.base==b.base || k.cerraduraId==id)
+    && (a==null || a.base==b.base && b.codigos.diff(a.codigos).changedKeys().size()==0 && b.codigos.diff(a.codigos).removedKeys().size()==0)
+    && (a!=null && a.espacioId==b.espacioId || l1Activo('espacios',b.espacioId))
+    && (b.bienId==null || a!=null && a.bienId==b.bienId || l1Activo('bienes',b.bienId))
+    && (b.estado=='activa' && b.reemplazadaPor==null && b.motivoCambio==null || b.estado=='reemplazada' && b.reemplazadaPor is string
+      && b.motivoCambio in ['Pérdida de llave','Salida de personal / seguridad','Daño o desgaste','Rotación preventiva','Otro'] && txt(b.detalleCambio,1,500)
+      && getAfter(/databases/$(db)/documents/cerraduras/$(b.reemplazadaPor)).data.estado=='activa'
+      && getAfter(/databases/$(db)/documents/cerraduras/$(b.reemplazadaPor)).data.base==b.base)
+    && (puedeEscribir() || esTecnico() && get(/databases/$(db)/documents/llaves/$(b.ancla)).data.sinIdentificar==true && k.sinIdentificar==false
+      && b.estado=='activa' && (a==null ? id==k.base && b.espacioId==k.espacioId && b.bienId==k.bienId && b.detalleCambio=='' : id==k.cerraduraId && b.diff(a).affectedKeys().hasOnly(['codigos','ancla','u','op','_m'])));
+}
+function l1Indice(id,a,b) {
+  let k=getAfter(/databases/$(db)/documents/llaves/$(b.ancla)).data;
+  return b.keys().hasOnly(['clase','codigo','base','cerraduraId','codigos','ancla','u','op','_m'])
+    && b.clase=='indice_llaves' && b.codigo==id && k.indiceId==id && id==l1IndiceId(k)
+    && b.base==k.base && b.cerraduraId==k.cerraduraId && b.u==request.auth.uid && b._m==request.time && b.op==k.op && k._m==request.time
+    && b.codigos is map && b.codigos.size()<=50 && b.codigos.get(k.codigo,'')==b.ancla
+    && (a==null || a.base==b.base && a.cerraduraId==b.cerraduraId && b.codigos.diff(a.codigos).changedKeys().size()==0 && b.codigos.diff(a.codigos).removedKeys().size()==0)
+    && (puedeEscribir() || esTecnico() && get(/databases/$(db)/documents/llaves/$(b.ancla)).data.sinIdentificar==true && k.sinIdentificar==false
+      && (a==null ? b.codigos.keys().hasOnly([k.codigo]) : b.codigos.diff(a.codigos).addedKeys().hasOnly([k.codigo])));
+}
+match /cerraduras/{id} {
+  allow read: if activo();
+  allow create: if (request.resource.data.get('clase','')=='indice_llaves' ? l1Indice(id,null,request.resource.data) : l1Cerradura(id,null,request.resource.data));
+  allow update: if (request.resource.data.get('clase','')=='indice_llaves' ? l1Indice(id,resource.data,request.resource.data) : l1Cerradura(id,resource.data,request.resource.data));
+  allow delete: if false;
+}
   }
 }
